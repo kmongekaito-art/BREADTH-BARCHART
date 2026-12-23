@@ -3,7 +3,6 @@ import sys
 import asyncio
 import subprocess
 import threading
-
 import streamlit as st
 import streamlit.components.v1 as components
 import pandas as pd
@@ -15,32 +14,6 @@ from plotly.subplots import make_subplots
 
 # Configuración de la página
 st.set_page_config(page_title="Market Breadth Analyzer (Barchart)", layout="wide")
-
-
-def run_coro_in_thread(coro, timeout=300):
-    """Ejecuta una corrutina en un hilo con su propio event loop.
-
-    Necesario porque el hilo de Streamlit ya puede tener un loop en marcha y
-    NO queremos tocar el loop del servidor (nest_asyncio lo rompe).
-    """
-    result = {}
-
-    def _runner():
-        try:
-            result["value"] = asyncio.run(coro)
-        except BaseException as exc:
-            result["error"] = exc
-
-    thread = threading.Thread(target=_runner, daemon=True)
-    thread.start()
-    thread.join(timeout=timeout)
-
-    if thread.is_alive():
-        raise TimeoutError(f"La descarga superó {timeout}s")
-    if "error" in result:
-        raise result["error"]
-    return result.get("value")
-
 
 # ==========================================
 # MAPEO DE TICKERS A SÍMBOLOS DE BARCHART
@@ -55,39 +28,41 @@ BARCHART_SYMBOLS = {
 # ==========================================
 with st.sidebar:
     st.title("⚙️ Configuración")
-    st.markdown("### Selección de Índice")
     ticker = st.selectbox("Mercado a analizar:", ["SPY", "QQQ"], index=0)
     st.markdown("---")
-    st.info("💡 *La primera vez tardará ~15s. Si falla, usa el menú (⋮) -> 'Clear cache' y recarga.*")
+    st.info("💡 *La primera vez tardará ~30-60s en instalar Chromium y hacer scraping. Si falla, usa el menú (⋮) -> 'Clear cache' y recarga.*")
 
 # ==========================================
-# PASO 2: DESCARGA DE DATOS (Lógica original de Colab + Espera Segura)
+# PASO 2: INSTALACIÓN DE CHROMIUM
 # ==========================================
 @st.cache_resource(show_spinner="🔧 Preparando Chromium (solo la primera vez, ~1 min)...")
 def ensure_chromium_installed():
-    """Streamlit Cloud no trae el binario de Chromium: lo instalamos una vez por proceso."""
+    """Instala el binario de Chromium en el entorno de Streamlit Cloud."""
     try:
+        st.write("⏳ Instalando/Verificando Chromium...")
         proc = subprocess.run(
             [sys.executable, "-m", "playwright", "install", "chromium"],
-            capture_output=True, text=True, timeout=900,
+            capture_output=True, text=True, timeout=120
         )
         if proc.returncode != 0:
-            print(f"⚠️ playwright install falló: {proc.stderr[-2000:]}")
+            st.warning(f"⚠️ playwright install falló: {proc.stderr[-500:]}")
         return proc.returncode == 0
     except Exception as exc:
-        print(f"⚠️ No se pudo preparar Chromium: {exc}")
+        st.warning(f"⚠️ No se pudo preparar Chromium: {exc}")
         return False
 
-
+# ==========================================
+# PASO 3: LÓGICA DE SCRAPING (Estilo Colab)
+# ==========================================
 def _parsear_respuesta(raw_text):
     """Convierte la respuesta CSV de Barchart en una Serie de cierres indexada por fecha."""
     text = raw_text.strip()
     if not text:
         return None
-
+    
     primera = text.splitlines()[0].lower()
     tiene_cabecera = "date" in primera and ("close" in primera or "symbol" in primera)
-
+    
     if tiene_cabecera:
         df = pd.read_csv(StringIO(text))
     else:
@@ -96,121 +71,134 @@ def _parsear_respuesta(raw_text):
             header=None,
             names=["Symbol", "Date", "Open", "High", "Low", "Close", "Volume"],
         )
-
+    
     df.columns = [str(c).strip().strip('"') for c in df.columns]
     cols = {c.lower(): c for c in df.columns}
     date_col = cols.get("date") or cols.get("timestamp")
     close_col = cols.get("close") or cols.get("last")
+    
     if not date_col or not close_col:
         raise ValueError(f"Columnas no reconocidas: {list(df.columns)}")
-
+    
     df[date_col] = pd.to_datetime(df[date_col], errors="coerce")
     df = df.dropna(subset=[date_col]).sort_values(date_col).set_index(date_col)
     return pd.to_numeric(df[close_col], errors="coerce")
 
 
 async def capturar_csv_barchart(simbolos):
-    """Descarga los cierres de cada símbolo interceptando la respuesta 'queryeod' de Barchart."""
+    """Descarga los cierres interceptando la respuesta 'queryeod' (Lógica probada en Colab)."""
     resultados = {}
     async with async_playwright() as p:
         browser = await p.chromium.launch(
             headless=True,
-            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"]
+            args=[
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-blink-features=AutomationControlled",
+                "--disable-gpu",
+                "--disable-software-rasterizer"
+            ]
         )
         try:
             for simbolo in simbolos:
                 url = f"https://www.barchart.com/stocks/quotes/{simbolo}/interactive-chart"
                 context = await browser.new_context(
                     user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                    viewport={"width": 1920, "height": 1080}, locale="en-US"
+                    viewport={"width": 1920, "height": 1080},
+                    locale="en-US"
                 )
+                page = await context.new_page()
+                
+                # Lógica idéntica a la que funciona en Colab
+                raw_text = [None]
+                
+                async def handle_response(response):
+                    if "queryeod" in response.url and response.ok and raw_text[0] is None:
+                        raw_text[0] = await response.text()
+                
+                page.on("response", handle_response)
+                
                 try:
-                    page = await context.new_page()
-                    loop = asyncio.get_running_loop()
-                    raw_future = loop.create_future()
-
-                    def _on_response(response):
-                        if raw_future.done():
-                            return
-                        if "queryeod" in response.url and response.ok:
-                            async def _store():
-                                try:
-                                    data = await response.text()
-                                    if not raw_future.done():
-                                        raw_future.set_result(data)
-                                except Exception as exc:
-                                    if not raw_future.done():
-                                        raw_future.set_exception(exc)
-                            asyncio.ensure_future(_store())
-
-                    page.on("response", _on_response)
-
-                    try:
-                        await page.goto(url, wait_until="domcontentloaded", timeout=45000)
-                    except Exception as exc:
-                        print(f"⚠️ Navegación {simbolo}: {exc}")
-
-                    if not raw_future.done():
-                        try:
-                            await page.wait_for_load_state("networkidle", timeout=8000)
-                        except Exception:
-                            pass
-
-                    try:
-                        raw_text = await asyncio.wait_for(raw_future, timeout=20)
-                    except Exception:
-                        raw_text = None
-                        print(f"⚠️ Timeout (20s) esperando respuesta de {simbolo}")
-
-                    if raw_text:
-                        try:
-                            serie = _parsear_respuesta(raw_text)
-                            if serie is not None and not serie.empty:
-                                resultados[simbolo] = serie
-                            else:
-                                print(f"⚠️ Respuesta vacía para {simbolo}")
-                        except Exception as exc:
-                            print(f"⚠️ Error procesando {simbolo}: {exc}")
+                    await page.goto(url, wait_until="networkidle", timeout=60000)
+                    await page.wait_for_timeout(10000)  # Espera activa de 10s como en Colab
+                    
+                    if raw_text[0]:
+                        serie = _parsear_respuesta(raw_text[0])
+                        if serie is not None and not serie.empty:
+                            resultados[simbolo] = serie
+                            print(f"✓ Datos obtenidos para {simbolo}")
+                        else:
+                            print(f"⚠️ Respuesta vacía o inválida para {simbolo}")
+                    else:
+                        print(f"⚠️ No se interceptó 'queryeod' para {simbolo}")
+                        
+                except Exception as exc:
+                    print(f"⚠️ Error de navegación en {simbolo}: {exc}")
                 finally:
                     await context.close()
         finally:
             await browser.close()
+            
     return resultados
 
 
-@st.cache_data(show_spinner="🕷️ Scraping Barchart (Primera vez puede tardar 10-20s)...", ttl=3600)
+def run_async_in_thread(coro, timeout=120):
+    """Ejecuta la corrutina en un hilo independiente para no bloquear Streamlit."""
+    result = {}
+    def _runner():
+        try:
+            result["value"] = asyncio.run(coro)
+        except BaseException as exc:
+            result["error"] = exc
+            
+    thread = threading.Thread(target=_runner, daemon=True)
+    thread.start()
+    thread.join(timeout=timeout)
+    
+    if thread.is_alive():
+        raise TimeoutError(f"La descarga superó los {timeout} segundos (límite de Streamlit Cloud).")
+    if "error" in result:
+        raise result["error"]
+    return result.get("value")
+
+
+@st.cache_data(show_spinner="🕷️ Extrayendo datos de Barchart (Puede tardar 30-60s)...", ttl=3600)
 def get_barchart_data(ticker_selected):
     simbolos = BARCHART_SYMBOLS[ticker_selected]
     ensure_chromium_installed()
-    cierres_dict = run_coro_in_thread(capturar_csv_barchart(simbolos), timeout=300)
-
-    if cierres_dict:
-        df = pd.concat(cierres_dict, axis=1)
-        df.columns = [str(col).replace('$', '') for col in df.columns]
-        return df
+    
+    with st.spinner(f"Conectando con Barchart para {', '.join(simbolos)}..."):
+        try:
+            cierres_dict = run_async_in_thread(capturar_csv_barchart(simbolos), timeout=120)
+            if cierres_dict:
+                df = pd.concat(cierres_dict, axis=1)
+                df.columns = [str(col).replace('$', '') for col in df.columns]
+                return df
+        except Exception as e:
+            st.error(f"Error crítico en el scraping: {str(e)}")
+            return None
     return None
 
 # ==========================================
-# PASO 3: CÁLCULO DE INDICADORES
+# PASO 4: CÁLCULO DE INDICADORES
 # ==========================================
 @st.cache_data(show_spinner="🧮 Calculando indicadores de amplitud...")
 def calculate_indicators(df_barchart, ticker_selected):
     SPADVDEC = pd.DataFrame(index=df_barchart.index)
     
-    # Mapeo seguro y explícito (Corregido: HIGN/LOWN para SPY, HIGQ/LOWQ para QQQ)
     if ticker_selected == 'SPY':
         col_map = {'Avance': 'AVVT', 'Descenso': 'DVCT', 'NewHigh': 'HIGN', 'NewLow': 'LOWN'}
     else: # QQQ
         col_map = {'Avance': 'AVVQ', 'Descenso': 'DVCQ', 'NewHigh': 'HIGQ', 'NewLow': 'LOWQ'}
-
+        
     for new_name, old_name in col_map.items():
         if old_name in df_barchart.columns:
             SPADVDEC[new_name] = df_barchart[old_name]
         else:
             st.error(f"⚠️ Error interno: La columna {old_name} no existe en el DataFrame descargado.")
             st.stop()
-
-    # Cálculos (Lógica de tu script de Colab)
+            
+    # Cálculos
     SPADVDEC['LIN'] = (SPADVDEC['Avance'] - SPADVDEC['Descenso']).cumsum()
     SPADVDEC['RATIO'] = (SPADVDEC['Avance'] - SPADVDEC['Descenso']) / (SPADVDEC['Avance'] + SPADVDEC['Descenso'])
     SPADVDEC['LINADN'] = SPADVDEC['RATIO'].cumsum()
@@ -248,7 +236,7 @@ except Exception as exc:
     st.stop()
 
 if stock is None or stock.empty:
-    st.error(f"yfinance no devolvió datos para {ticker}. Recarga la página en unos segundos.")
+    st.error(f"yfinance no devolvió datos para {ticker}.")
     st.stop()
 
 if isinstance(stock.columns, pd.MultiIndex):
@@ -256,19 +244,19 @@ if isinstance(stock.columns, pd.MultiIndex):
 
 # 2. Datos de Barchart e Indicadores
 df_barchart = get_barchart_data(ticker)
-if df_barchart is None:
-    st.error("No se pudieron descargar los datos de Barchart. Pulsa F5 o usa 'Clear cache' y recarga.")
+
+if df_barchart is None or df_barchart.empty:
+    st.error("❌ No se pudieron descargar los datos de Barchart. Revisa los logs o usa 'Clear cache' y recarga.")
     st.stop()
 
 faltan = [s.replace('$', '') for s in BARCHART_SYMBOLS[ticker] if s.replace('$', '') not in df_barchart.columns]
 if faltan:
-    st.error(f"⚠️ **Fallo en la descarga:** no se obtuvieron {', '.join(faltan)}. Recarga la página (F5) o usa 'Clear cache'.")
-    st.stop()
+    st.warning(f"⚠️ **Advertencia:** No se obtuvieron datos para: {', '.join(faltan)}. El gráfico puede estar incompleto.")
 
 SPADVDEC = calculate_indicators(df_barchart, ticker)
 
 # ==========================================
-# PASO 4: INTERFAZ (Layout y Controles)
+# PASO 5: INTERFAZ Y GRÁFICO DINÁMICO
 # ==========================================
 INDICATOR_GROUPS = {
     'MIMACD + Señal': ['MIMACD', 'EMAMIMACD'],
@@ -285,29 +273,25 @@ col_chart, col_controls = st.columns([4, 1])
 with col_controls:
     st.subheader("📊 Config. Paneles")
     num_panels = st.selectbox("Nº de paneles inferiores:", [1, 2, 3], index=1)
-    
     group_names = list(INDICATOR_GROUPS.keys())
     selected_indicators = []
-    
     default_options = ['MIMACD + Señal', 'New Highs vs New Lows', 'McClellan Oscillator']
+    
     for i in range(num_panels):
         default_idx = group_names.index(default_options[i]) if i < len(default_options) else 0
         ind = st.selectbox(f"Panel {i+1}:", group_names, index=default_idx, key=f"ind_{i}")
         selected_indicators.append(ind)
 
-# ==========================================
-# PASO 5: GRÁFICO DINÁMICO PLOTLY
-# ==========================================
 with col_chart:
     total_rows = 1 + num_panels
     row_heights = [0.6] + [0.4 / num_panels] * num_panels
     specs = [[{"secondary_y": True}]] + [[{"secondary_y": False}]] * num_panels
-
+    
     fig = make_subplots(
         rows=total_rows, cols=1, shared_xaxes=True,
         vertical_spacing=0.03, row_heights=row_heights, specs=specs
     )
-
+    
     # Panel Principal
     fig.add_trace(go.Candlestick(
         x=stock.index, open=stock['Open'], high=stock['High'],
@@ -318,20 +302,19 @@ with col_chart:
     fig.add_trace(go.Bar(
         x=stock.index, y=stock['Volume'], name='Volumen', opacity=0.3, marker_color='gray'
     ), row=1, col=1, secondary_y=True)
-
+    
     # Paneles de Indicadores
     colors = ['#2962FF', '#FF6D00', '#00C853', '#D50000', '#9C27B0']
     for i, group_name in enumerate(selected_indicators):
         row_num = i + 2
         indicators_in_group = INDICATOR_GROUPS[group_name]
-        
         for j, col_name in enumerate(indicators_in_group):
             color = colors[j % len(colors)]
             fig.add_trace(go.Scatter(
                 x=SPADVDEC.index, y=SPADVDEC[col_name],
                 line=dict(color=color, width=1.5), name=col_name
             ), row=row_num, col=1)
-
+            
     # Layout general
     fig.update_layout(
         title=f"Análisis de Amplitud de Mercado: {ticker}",
@@ -341,17 +324,14 @@ with col_chart:
         template="plotly_dark",
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
     )
+    
     fig.update_yaxes(title_text="Precio", secondary_y=False, row=1, col=1)
     fig.update_yaxes(title_text="Volumen", secondary_y=True, row=1, col=1, showgrid=False)
-    
     for i in range(num_panels):
         fig.update_yaxes(title_text=selected_indicators[i], row=i+2, col=1)
-        
     fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])])
-
-    # ==========================================
-    # PASO 6: INYECCIÓN DE JAVASCRIPT
-    # ==========================================
+    
+    # Inyección de JavaScript para la etiqueta de precio
     js_code = """
     <script>
     function _tv() {
@@ -378,7 +358,7 @@ with col_chart:
     setTimeout(_tv, 500);
     </script>
     """
-
+    
     html_str = fig.to_html(
         include_plotlyjs=True,
         config={
@@ -387,6 +367,4 @@ with col_chart:
             'displaylogo': False
         }
     )
-    
     components.html(html_str + js_code, height=870)
-
