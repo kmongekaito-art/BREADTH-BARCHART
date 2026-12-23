@@ -24,7 +24,7 @@ BARCHART_SYMBOLS = {
 }
 
 # ==========================================
-# PASO 1: INSTALACIÓN DE CHROMIUM (Simplificada)
+# PASO 1: INSTALACIÓN DE CHROMIUM
 # ==========================================
 @st.cache_resource(show_spinner="🔧 Preparando Chromium (solo la primera vez, ~1 min)...")
 def ensure_chromium_installed():
@@ -45,7 +45,7 @@ def ensure_chromium_installed():
         return False
 
 # ==========================================
-# PASO 2: LÓGICA DE SCRAPING (IDÉNTICA A COLAB)
+# PASO 2: LÓGICA DE SCRAPING
 # ==========================================
 def _parsear_respuesta(raw_text):
     """Convierte la respuesta CSV de Barchart en una Serie de cierres indexada por fecha."""
@@ -217,14 +217,23 @@ with st.sidebar:
     if editar_manual:
         st.caption("Edita las celdas que quieras. Puedes **añadir filas nuevas** al final (botón `+`). El código reordenará todo por fecha al guardar.")
 
-        # DataFrame para el editor: fecha como columna (no índice)
-        df_edit = stock_yahoo.reset_index().rename(columns={"Date": "Fecha"})
+        # 🔑 CLAVE: si ya hay datos editados guardados, el editor los muestra a ellos (no a Yahoo)
+        if "stock_editado" in st.session_state and not st.session_state["stock_editado"].empty:
+            df_base_editor = st.session_state["stock_editado"].reset_index()
+            # El índice al hacer reset_index() se llama "Date" o "index" según el caso
+            if "Date" in df_base_editor.columns:
+                df_base_editor = df_base_editor.rename(columns={"Date": "Fecha"})
+            elif df_base_editor.columns[0] != "Fecha":
+                df_base_editor = df_base_editor.rename(columns={df_base_editor.columns[0]: "Fecha"})
+        else:
+            df_base_editor = stock_yahoo.reset_index().rename(columns={"Date": "Fecha"})
+
         for c in ["Open", "High", "Low", "Close", "Volume"]:
-            if c in df_edit.columns:
-                df_edit[c] = pd.to_numeric(df_edit[c], errors="coerce")
+            if c in df_base_editor.columns:
+                df_base_editor[c] = pd.to_numeric(df_base_editor[c], errors="coerce")
 
         edited = st.data_editor(
-            df_edit,
+            df_base_editor,
             num_rows="dynamic",                 # permite añadir filas nuevas
             use_container_width=True,
             height=420,
@@ -239,6 +248,13 @@ with st.sidebar:
             key=f"editor_{ticker}",
             disabled=[]
         )
+
+        # Info rápida: rango de fechas y nº de filas
+        if not df_base_editor.empty and "Fecha" in df_base_editor.columns:
+            fechas_validas = pd.to_datetime(df_base_editor["Fecha"], errors="coerce").dropna()
+            if not fechas_validas.empty:
+                st.caption(f"📋 Editor: **{len(df_base_editor)}** filas | "
+                           f"desde **{fechas_validas.min().date()}** hasta **{fechas_validas.max().date()}**")
 
         col_a, col_b, col_c = st.columns(3)
         with col_a:
@@ -255,7 +271,6 @@ with st.sidebar:
             df_tmp["Fecha"] = pd.to_datetime(df_tmp["Fecha"], errors="coerce")
             df_tmp = df_tmp.dropna(subset=["Fecha"])
 
-            # Validaciones básicas
             if df_tmp.empty:
                 st.error("❌ No hay filas válidas para guardar.")
             else:
@@ -272,12 +287,14 @@ with st.sidebar:
                 df_tmp["Volume"] = df_tmp["Volume"].round(0)
 
                 st.session_state["stock_editado"] = df_tmp
-                st.success(f"✅ Datos guardados y ordenados ({len(df_tmp)} filas). Gráfico actualizado.")
+                st.success(f"✅ Datos guardados y ordenados ({len(df_tmp)} filas). "
+                           f"Rango: {df_tmp.index.min().date()} → {df_tmp.index.max().date()}")
 
         # --- RESTAURAR YAHOO ---
         if restaurar:
             st.session_state.pop("stock_editado", None)
             st.info("↩️ Datos restaurados a los originales de Yahoo Finance.")
+            st.rerun()   # 🔑 Fuerza el rerun para que el editor se reconstruya desde Yahoo
 
         # --- EXPORTAR CSV ---
         if descargar:
