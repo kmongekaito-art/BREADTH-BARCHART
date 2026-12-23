@@ -329,4 +329,116 @@ if df_barchart is None or df_barchart.empty:
 
 faltan = [s.replace('$', '') for s in BARCHART_SYMBOLS[ticker] if s.replace('$', '') not in df_barchart.columns]
 if faltan:
-   
+    st.warning(f"⚠️ **Advertencia:** No se obtuvieron datos para: {', '.join(faltan)}. El gráfico puede estar incompleto.")
+
+SPADVDEC = calculate_indicators(df_barchart, ticker)
+
+# ==========================================
+# PASO 4: INTERFAZ Y GRÁFICO DINÁMICO
+# ==========================================
+INDICATOR_GROUPS = {
+    'MIMACD + Señal': ['MIMACD', 'EMAMIMACD'],
+    'McClellan Oscillator': ['McCellan'],
+    'SUMM Index': ['SUMM'],
+    'Long MIMACD + Señal': ['longMIMACD', 'longEMAMIMACD'],
+    'ADn (Accumulation/Distribution)': ['ADn'],
+    'Avances vs Descensos': ['Avance', 'Descenso'],
+    'New Highs vs New Lows': ['NewHigh', 'NewLow']
+}
+
+col_chart, col_controls = st.columns([4, 1])
+with col_controls:
+    st.subheader("📊 Config. Paneles")
+    num_panels = st.selectbox("Nº de paneles inferiores:", [1, 2, 3], index=1)
+    group_names = list(INDICATOR_GROUPS.keys())
+    selected_indicators = []
+    default_options = ['MIMACD + Señal', 'New Highs vs New Lows', 'McClellan Oscillator']
+    for i in range(num_panels):
+        default_idx = group_names.index(default_options[i]) if i < len(default_options) else 0
+        ind = st.selectbox(f"Panel {i+1}:", group_names, index=default_idx, key=f"ind_{i}")
+        selected_indicators.append(ind)
+
+with col_chart:
+    total_rows = 1 + num_panels
+    row_heights = [0.6] + [0.4 / num_panels] * num_panels
+    specs = [[{"secondary_y": True}]] + [[{"secondary_y": False}]] * num_panels
+    fig = make_subplots(
+        rows=total_rows, cols=1, shared_xaxes=True,
+        vertical_spacing=0.03, row_heights=row_heights, specs=specs
+    )
+
+    # Panel Principal
+    fig.add_trace(go.Candlestick(
+        x=stock.index, open=stock['Open'], high=stock['High'],
+        low=stock['Low'], close=stock['Close'], name=ticker,
+        increasing_line_color='#26A69A', decreasing_line_color='#EF5350'
+    ), row=1, col=1)
+
+    fig.add_trace(go.Bar(
+        x=stock.index, y=stock['Volume'], name='Volumen', opacity=0.3, marker_color='gray'
+    ), row=1, col=1, secondary_y=True)
+
+    # Paneles de Indicadores
+    colors = ['#2962FF', '#FF6D00', '#00C853', '#D50000', '#9C27B0']
+    for i, group_name in enumerate(selected_indicators):
+        row_num = i + 2
+        indicators_in_group = INDICATOR_GROUPS[group_name]
+        for j, col_name in enumerate(indicators_in_group):
+            color = colors[j % len(colors)]
+            fig.add_trace(go.Scatter(
+                x=SPADVDEC.index, y=SPADVDEC[col_name],
+                line=dict(color=color, width=1.5), name=col_name
+            ), row=row_num, col=1)
+
+    # Layout general
+    fig.update_layout(
+        title=f"Análisis de Amplitud de Mercado: {ticker}",
+        xaxis_rangeslider_visible=False,
+        height=850,
+        hovermode="x",
+        template="plotly_dark",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
+    )
+    fig.update_yaxes(title_text="Precio", secondary_y=False, row=1, col=1)
+    fig.update_yaxes(title_text="Volumen", secondary_y=True, row=1, col=1, showgrid=False)
+    for i in range(num_panels):
+        fig.update_yaxes(title_text=selected_indicators[i], row=i+2, col=1)
+    fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])])
+
+    # Inyección de JavaScript para la etiqueta de precio
+    js_code = """
+    <script>
+    function _tv() {
+        var gd = document.getElementsByClassName('plotly-graph-div')[0];
+        if(!gd) return setTimeout(_tv, 200);
+        var lbl = document.createElement('div');
+        Object.assign(lbl.style, {
+            position:'absolute', right:'45px', backgroundColor:'#2a2e39',
+            color:'#d1d4dc', padding:'3px 6px', borderRadius:'3px',
+            fontSize:'11px', zIndex:'1000', display:'none', pointerEvents:'none'
+        });
+        gd.appendChild(lbl);
+        gd.addEventListener('mousemove', (e) => {
+            var ya = gd._fullLayout.yaxis, box = gd.getBoundingClientRect(),
+            yM = e.clientY - box.top, p = ya.p2c(yM - gd._fullLayout.margin.t);
+            if (p >= ya.range[0] && p <= ya.range[1]) {
+                lbl.style.top = (yM - 10) + 'px';
+                lbl.innerHTML = p.toFixed(2);
+                lbl.style.display = 'block';
+            } else lbl.style.display = 'none';
+        });
+        gd.addEventListener('mouseleave', () => lbl.style.display = 'none');
+    }
+    setTimeout(_tv, 500);
+    </script>
+    """
+
+    html_str = fig.to_html(
+        include_plotlyjs=True,
+        config={
+            'displayModeBar': True,
+            'modeBarButtonsToAdd': ['drawline', 'drawopenpath', 'drawrect', 'eraseshape'],
+            'displaylogo': False
+        }
+    )
+    components.html(html_str + js_code, height=870)
