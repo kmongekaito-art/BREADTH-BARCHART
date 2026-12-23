@@ -31,8 +31,6 @@ def ensure_chromium_installed():
     """Instala Chromium sin capturar la salida, evitando que parezca congelado."""
     try:
         print("⏳ Iniciando verificación/descarga de Chromium... (revisa los logs si tarda)")
-        # Eliminamos capture_output para que los logs de Streamlit muestren el progreso real
-        # y no se sature la memoria del buffer si la red es lenta.
         proc = subprocess.run(
             [sys.executable, "-m", "playwright", "install", "chromium"],
             text=True, timeout=180
@@ -54,25 +52,18 @@ def _parsear_respuesta(raw_text):
     text = raw_text.strip()
     if not text:
         return None
-    
-    # Añadimos cabecera por si acaso, igual que en Colab
     header = "Symbol,Date,Open,High,Low,Close,Volume"
     csv_completo = header + "\n" + text
-    
     df = pd.read_csv(StringIO(csv_completo))
     df.columns = [str(c).strip().strip('"') for c in df.columns]
-    
     cols = {c.lower(): c for c in df.columns}
     date_col = cols.get("date") or cols.get("timestamp")
     close_col = cols.get("close") or cols.get("last")
-    
     if not date_col or not close_col:
         raise ValueError(f"Columnas no reconocidas: {list(df.columns)}")
-    
     df[date_col] = pd.to_datetime(df[date_col], errors="coerce")
     df = df.dropna(subset=[date_col]).sort_values(date_col).set_index(date_col)
     return pd.to_numeric(df[close_col], errors="coerce")
-
 
 async def capturar_csv_barchart(simbolos):
     """Lógica exacta del script de Colab, adaptada para devolver un diccionario de Series."""
@@ -91,19 +82,16 @@ async def capturar_csv_barchart(simbolos):
                     locale="en-US"
                 )
                 page = await context.new_page()
-                
-                # --- LÓGICA EXACTA DE COLAB ---
+
                 raw_text = [None]
-                
                 async def handle_response(response):
                     if "queryeod" in response.url and response.ok and raw_text[0] is None:
                         raw_text[0] = await response.text()
-                
                 page.on("response", lambda resp: asyncio.ensure_future(handle_response(resp)))
-                
+
                 await page.goto(url, wait_until="networkidle")
-                await page.wait_for_timeout(10000)  # La espera mágica de 10s que funciona en Colab
-                
+                await page.wait_for_timeout(10000)
+
                 if raw_text[0]:
                     try:
                         serie = _parsear_respuesta(raw_text[0])
@@ -116,13 +104,10 @@ async def capturar_csv_barchart(simbolos):
                         print(f"  ✗ {simbolo} — error parseando: {e}")
                 else:
                     print(f"  ✗ {simbolo} — no se interceptó 'queryeod'")
-                
                 await context.close()
         finally:
             await browser.close()
-            
     return resultados
-
 
 def run_async_in_thread(coro, timeout=120):
     """Ejecuta la corrutina en un hilo independiente con su propio event loop."""
@@ -132,23 +117,19 @@ def run_async_in_thread(coro, timeout=120):
             result["value"] = asyncio.run(coro)
         except BaseException as exc:
             result["error"] = exc
-            
     thread = threading.Thread(target=_runner, daemon=True)
     thread.start()
     thread.join(timeout=timeout)
-    
     if thread.is_alive():
         raise TimeoutError(f"La descarga superó los {timeout} segundos.")
     if "error" in result:
         raise result["error"]
     return result.get("value")
 
-
 @st.cache_data(show_spinner="🕷️ Extrayendo datos de Barchart (Puede tardar 30-60s)...", ttl=3600)
 def get_barchart_data(ticker_selected):
     simbolos = BARCHART_SYMBOLS[ticker_selected]
     ensure_chromium_installed()
-    
     with st.spinner(f"Conectando con Barchart para {', '.join(simbolos)}..."):
         try:
             cierres_dict = run_async_in_thread(capturar_csv_barchart(simbolos), timeout=120)
@@ -167,44 +148,36 @@ def get_barchart_data(ticker_selected):
 @st.cache_data(show_spinner="🧮 Calculando indicadores de amplitud...")
 def calculate_indicators(df_barchart, ticker_selected):
     SPADVDEC = pd.DataFrame(index=df_barchart.index)
-    
     if ticker_selected == 'SPY':
         col_map = {'Avance': 'AVVT', 'Descenso': 'DVCT', 'NewHigh': 'HIGN', 'NewLow': 'LOWN'}
-    else: # QQQ
+    else:
         col_map = {'Avance': 'AVVQ', 'Descenso': 'DVCQ', 'NewHigh': 'HIGQ', 'NewLow': 'LOWQ'}
-        
+
     for new_name, old_name in col_map.items():
         if old_name in df_barchart.columns:
             SPADVDEC[new_name] = df_barchart[old_name]
         else:
             st.error(f"⚠️ Error interno: La columna {old_name} no existe en el DataFrame descargado.")
             st.stop()
-            
-    # Cálculos
+
     SPADVDEC['LIN'] = (SPADVDEC['Avance'] - SPADVDEC['Descenso']).cumsum()
     SPADVDEC['RATIO'] = (SPADVDEC['Avance'] - SPADVDEC['Descenso']) / (SPADVDEC['Avance'] + SPADVDEC['Descenso'])
     SPADVDEC['LINADN'] = SPADVDEC['RATIO'].cumsum()
-    
     roll_min = SPADVDEC['LINADN'].rolling(window=21).min()
     roll_max = SPADVDEC['LINADN'].rolling(window=21).max()
     rango = roll_max - roll_min
     SPADVDEC['FORMULA'] = ((SPADVDEC['LINADN'] - roll_min) / rango.mask(rango == 0)) * 100
     SPADVDEC['ADn'] = SPADVDEC['FORMULA'].ewm(span=7).mean()
-    
     SPADVDEC['MIMACD'] = SPADVDEC['LIN'].ewm(span=3).mean() - SPADVDEC['LIN'].ewm(span=8).mean()
     SPADVDEC['EMAMIMACD'] = SPADVDEC['MIMACD'].ewm(span=2, adjust=False).mean()
-    
     SPADVDEC['SUMM_SHORT'] = (SPADVDEC['Avance'] - SPADVDEC['Descenso']).ewm(span=19).mean()
     SPADVDEC['SUMM_LONG'] = (SPADVDEC['Avance'] - SPADVDEC['Descenso']).ewm(span=39).mean()
     SPADVDEC['SUMM'] = (SPADVDEC['SUMM_SHORT'] - SPADVDEC['SUMM_LONG']).cumsum()
-    
     SPADVDEC['AvanceEMA19'] = SPADVDEC['Avance'].ewm(span=19).mean()
     SPADVDEC['AvanceEMA39'] = SPADVDEC['Avance'].ewm(span=39).mean()
     SPADVDEC['McCellan'] = SPADVDEC['AvanceEMA19'] - SPADVDEC['AvanceEMA39']
-    
     SPADVDEC['longMIMACD'] = SPADVDEC['LIN'].ewm(span=12).mean() - SPADVDEC['LIN'].ewm(span=26).mean()
     SPADVDEC['longEMAMIMACD'] = SPADVDEC['longMIMACD'].ewm(span=9).mean()
-    
     return SPADVDEC
 
 # ==========================================
@@ -216,23 +189,120 @@ with st.sidebar:
     st.markdown("---")
     st.info("💡 *La primera vez tardará ~1-2 min en instalar Chromium. Si falla, usa el menú (⋮) -> 'Clear cache' y recarga.*")
 
-# 1. Precio del ETF (yfinance)
-try:
-    stock = yf.download(ticker, start='2020-01-01', interval='1d', progress=False, auto_adjust=True)
-except Exception as exc:
-    st.error(f"No se pudo descargar el precio de {ticker}: {exc}")
-    st.stop()
+    # 1. Precio del ETF (yfinance) — SIEMPRE como base
+    try:
+        stock_yahoo = yf.download(ticker, start='2020-01-01', interval='1d', progress=False, auto_adjust=True)
+    except Exception as exc:
+        st.error(f"No se pudo descargar el precio de {ticker}: {exc}")
+        st.stop()
 
-if stock is None or stock.empty:
-    st.error(f"yfinance no devolvió datos para {ticker}.")
-    st.stop()
+    if stock_yahoo is None or stock_yahoo.empty:
+        st.error(f"yfinance no devolvió datos para {ticker}.")
+        st.stop()
 
-if isinstance(stock.columns, pd.MultiIndex):
-    stock.columns = stock.columns.get_level_values(0)
+    if isinstance(stock_yahoo.columns, pd.MultiIndex):
+        stock_yahoo.columns = stock_yahoo.columns.get_level_values(0)
+
+    # Si cambia el ticker, limpiar datos editados previos
+    if st.session_state.get("_ticker_prev") != ticker:
+        st.session_state.pop("stock_editado", None)
+        st.session_state["_ticker_prev"] = ticker
+
+    # ==========================================
+    # EDITOR MANUAL DE DATOS OHLCV
+    # ==========================================
+    st.markdown("---")
+    editar_manual = st.toggle("✏️ Editar datos manualmente (OHLCV)", value=False)
+
+    if editar_manual:
+        st.caption("Edita las celdas que quieras. Puedes **añadir filas nuevas** al final (botón `+`). El código reordenará todo por fecha al guardar.")
+
+        # DataFrame para el editor: fecha como columna (no índice)
+        df_edit = stock_yahoo.reset_index().rename(columns={"Date": "Fecha"})
+        for c in ["Open", "High", "Low", "Close", "Volume"]:
+            if c in df_edit.columns:
+                df_edit[c] = pd.to_numeric(df_edit[c], errors="coerce")
+
+        edited = st.data_editor(
+            df_edit,
+            num_rows="dynamic",                 # permite añadir filas nuevas
+            use_container_width=True,
+            height=420,
+            column_config={
+                "Fecha":  st.column_config.DateColumn("Fecha", format="YYYY-MM-DD", required=True),
+                "Open":   st.column_config.NumberColumn("Open",  format="%.4f", min_value=0.0),
+                "High":   st.column_config.NumberColumn("High",  format="%.4f", min_value=0.0),
+                "Low":    st.column_config.NumberColumn("Low",   format="%.4f", min_value=0.0),
+                "Close":  st.column_config.NumberColumn("Close", format="%.4f", min_value=0.0),
+                "Volume": st.column_config.NumberColumn("Volume", format="%d",   min_value=0,   step=1),
+            },
+            key=f"editor_{ticker}",
+            disabled=[]
+        )
+
+        col_a, col_b, col_c = st.columns(3)
+        with col_a:
+            aplicar = st.button("💾 Guardar y refrescar", type="primary", use_container_width=True)
+        with col_b:
+            restaurar = st.button("↩️ Restaurar Yahoo", use_container_width=True)
+        with col_c:
+            descargar = st.button("⬇️ Exportar CSV", use_container_width=True)
+
+        # --- GUARDAR + REFRESCAR ---
+        if aplicar:
+            df_tmp = edited.copy()
+            df_tmp = df_tmp.dropna(subset=["Fecha"])
+            df_tmp["Fecha"] = pd.to_datetime(df_tmp["Fecha"], errors="coerce")
+            df_tmp = df_tmp.dropna(subset=["Fecha"])
+
+            # Validaciones básicas
+            if df_tmp.empty:
+                st.error("❌ No hay filas válidas para guardar.")
+            else:
+                # Reordenar por fecha y eliminar duplicados (se queda el último editado)
+                df_tmp = df_tmp.sort_values("Fecha").drop_duplicates("Fecha", keep="last")
+                df_tmp = df_tmp.set_index("Fecha")
+                df_tmp.index.name = None
+
+                # Asegurar columnas OHLCV
+                for c in ["Open", "High", "Low", "Close", "Volume"]:
+                    if c not in df_tmp.columns:
+                        df_tmp[c] = 0.0
+                df_tmp = df_tmp[["Open", "High", "Low", "Close", "Volume"]].astype(float)
+                df_tmp["Volume"] = df_tmp["Volume"].round(0)
+
+                st.session_state["stock_editado"] = df_tmp
+                st.success(f"✅ Datos guardados y ordenados ({len(df_tmp)} filas). Gráfico actualizado.")
+
+        # --- RESTAURAR YAHOO ---
+        if restaurar:
+            st.session_state.pop("stock_editado", None)
+            st.info("↩️ Datos restaurados a los originales de Yahoo Finance.")
+
+        # --- EXPORTAR CSV ---
+        if descargar:
+            csv = edited.to_csv(index=False).encode("utf-8")
+            st.download_button(
+                "⬇️ Click para descargar",
+                data=csv,
+                file_name=f"{ticker}_editado.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+
+    # ==========================================
+    # DECIDIR QUÉ DATOS SE USAN FINALMENTE
+    # ==========================================
+    st.markdown("---")
+    if "stock_editado" in st.session_state and not st.session_state["stock_editado"].empty:
+        stock = st.session_state["stock_editado"]
+        st.success(f"🛠️ Usando **datos editados** para {ticker} ({len(stock)} filas)")
+    else:
+        stock = stock_yahoo
+        st.caption(f"📡 Usando datos originales de Yahoo Finance para {ticker}")
 
 # 2. Datos de Barchart e Indicadores
 df_barchart = get_barchart_data(ticker)
-
 if df_barchart is None or df_barchart.empty:
     st.error("❌ No se pudieron descargar los datos de Barchart. Revisa los logs o usa 'Clear cache' y recarga.")
     st.stop()
@@ -257,14 +327,12 @@ INDICATOR_GROUPS = {
 }
 
 col_chart, col_controls = st.columns([4, 1])
-
 with col_controls:
     st.subheader("📊 Config. Paneles")
     num_panels = st.selectbox("Nº de paneles inferiores:", [1, 2, 3], index=1)
     group_names = list(INDICATOR_GROUPS.keys())
     selected_indicators = []
     default_options = ['MIMACD + Señal', 'New Highs vs New Lows', 'McClellan Oscillator']
-    
     for i in range(num_panels):
         default_idx = group_names.index(default_options[i]) if i < len(default_options) else 0
         ind = st.selectbox(f"Panel {i+1}:", group_names, index=default_idx, key=f"ind_{i}")
@@ -274,23 +342,22 @@ with col_chart:
     total_rows = 1 + num_panels
     row_heights = [0.6] + [0.4 / num_panels] * num_panels
     specs = [[{"secondary_y": True}]] + [[{"secondary_y": False}]] * num_panels
-    
     fig = make_subplots(
         rows=total_rows, cols=1, shared_xaxes=True,
         vertical_spacing=0.03, row_heights=row_heights, specs=specs
     )
-    
+
     # Panel Principal
     fig.add_trace(go.Candlestick(
         x=stock.index, open=stock['Open'], high=stock['High'],
         low=stock['Low'], close=stock['Close'], name=ticker,
         increasing_line_color='#26A69A', decreasing_line_color='#EF5350'
     ), row=1, col=1)
-    
+
     fig.add_trace(go.Bar(
         x=stock.index, y=stock['Volume'], name='Volumen', opacity=0.3, marker_color='gray'
     ), row=1, col=1, secondary_y=True)
-    
+
     # Paneles de Indicadores
     colors = ['#2962FF', '#FF6D00', '#00C853', '#D50000', '#9C27B0']
     for i, group_name in enumerate(selected_indicators):
@@ -302,7 +369,7 @@ with col_chart:
                 x=SPADVDEC.index, y=SPADVDEC[col_name],
                 line=dict(color=color, width=1.5), name=col_name
             ), row=row_num, col=1)
-            
+
     # Layout general
     fig.update_layout(
         title=f"Análisis de Amplitud de Mercado: {ticker}",
@@ -312,13 +379,12 @@ with col_chart:
         template="plotly_dark",
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
     )
-    
     fig.update_yaxes(title_text="Precio", secondary_y=False, row=1, col=1)
     fig.update_yaxes(title_text="Volumen", secondary_y=True, row=1, col=1, showgrid=False)
     for i in range(num_panels):
         fig.update_yaxes(title_text=selected_indicators[i], row=i+2, col=1)
     fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])])
-    
+
     # Inyección de JavaScript para la etiqueta de precio
     js_code = """
     <script>
@@ -346,7 +412,7 @@ with col_chart:
     setTimeout(_tv, 500);
     </script>
     """
-    
+
     html_str = fig.to_html(
         include_plotlyjs=True,
         config={
