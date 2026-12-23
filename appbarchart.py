@@ -24,35 +24,30 @@ BARCHART_SYMBOLS = {
 }
 
 # ==========================================
-# PASO 1: SIDEBAR (Selección de Mercado)
-# ==========================================
-with st.sidebar:
-    st.title("⚙️ Configuración")
-    ticker = st.selectbox("Mercado a analizar:", ["SPY", "QQQ"], index=0)
-    st.markdown("---")
-    st.info("💡 *La primera vez tardará ~30-60s en instalar Chromium y hacer scraping. Si falla, usa el menú (⋮) -> 'Clear cache' y recarga.*")
-
-# ==========================================
-# PASO 2: INSTALACIÓN DE CHROMIUM
+# PASO 1: INSTALACIÓN DE CHROMIUM (Simplificada)
 # ==========================================
 @st.cache_resource(show_spinner="🔧 Preparando Chromium (solo la primera vez, ~1 min)...")
 def ensure_chromium_installed():
-    """Instala el binario de Chromium en el entorno de Streamlit Cloud."""
+    """Instala Chromium sin capturar la salida, evitando que parezca congelado."""
     try:
-        st.write("⏳ Instalando/Verificando Chromium...")
+        print("⏳ Iniciando verificación/descarga de Chromium... (revisa los logs si tarda)")
+        # Eliminamos capture_output para que los logs de Streamlit muestren el progreso real
+        # y no se sature la memoria del buffer si la red es lenta.
         proc = subprocess.run(
             [sys.executable, "-m", "playwright", "install", "chromium"],
-            capture_output=True, text=True, timeout=120
+            text=True, timeout=180
         )
-        if proc.returncode != 0:
-            st.warning(f"⚠️ playwright install falló: {proc.stderr[-500:]}")
+        print(f"✅ Proceso de Chromium finalizado. Código: {proc.returncode}")
         return proc.returncode == 0
+    except subprocess.TimeoutExpired:
+        st.error("⏱️ La instalación de Chromium tardó demasiado. Intenta recargar.")
+        return False
     except Exception as exc:
-        st.warning(f"⚠️ No se pudo preparar Chromium: {exc}")
+        st.error(f"⚠️ Error instalando Chromium: {exc}")
         return False
 
 # ==========================================
-# PASO 3: LÓGICA DE SCRAPING (Estilo Colab)
+# PASO 2: LÓGICA DE SCRAPING (IDÉNTICA A COLAB)
 # ==========================================
 def _parsear_respuesta(raw_text):
     """Convierte la respuesta CSV de Barchart en una Serie de cierres indexada por fecha."""
@@ -60,19 +55,13 @@ def _parsear_respuesta(raw_text):
     if not text:
         return None
     
-    primera = text.splitlines()[0].lower()
-    tiene_cabecera = "date" in primera and ("close" in primera or "symbol" in primera)
+    # Añadimos cabecera por si acaso, igual que en Colab
+    header = "Symbol,Date,Open,High,Low,Close,Volume"
+    csv_completo = header + "\n" + text
     
-    if tiene_cabecera:
-        df = pd.read_csv(StringIO(text))
-    else:
-        df = pd.read_csv(
-            StringIO(text),
-            header=None,
-            names=["Symbol", "Date", "Open", "High", "Low", "Close", "Volume"],
-        )
-    
+    df = pd.read_csv(StringIO(csv_completo))
     df.columns = [str(c).strip().strip('"') for c in df.columns]
+    
     cols = {c.lower(): c for c in df.columns}
     date_col = cols.get("date") or cols.get("timestamp")
     close_col = cols.get("close") or cols.get("last")
@@ -86,56 +75,49 @@ def _parsear_respuesta(raw_text):
 
 
 async def capturar_csv_barchart(simbolos):
-    """Descarga los cierres interceptando la respuesta 'queryeod' (Lógica probada en Colab)."""
+    """Lógica exacta del script de Colab, adaptada para devolver un diccionario de Series."""
     resultados = {}
     async with async_playwright() as p:
         browser = await p.chromium.launch(
             headless=True,
-            args=[
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-blink-features=AutomationControlled",
-                "--disable-gpu",
-                "--disable-software-rasterizer"
-            ]
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"]
         )
         try:
             for simbolo in simbolos:
                 url = f"https://www.barchart.com/stocks/quotes/{simbolo}/interactive-chart"
                 context = await browser.new_context(
-                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
                     viewport={"width": 1920, "height": 1080},
                     locale="en-US"
                 )
                 page = await context.new_page()
                 
-                # Lógica idéntica a la que funciona en Colab
+                # --- LÓGICA EXACTA DE COLAB ---
                 raw_text = [None]
                 
                 async def handle_response(response):
                     if "queryeod" in response.url and response.ok and raw_text[0] is None:
                         raw_text[0] = await response.text()
                 
-                page.on("response", handle_response)
+                page.on("response", lambda resp: asyncio.ensure_future(handle_response(resp)))
                 
-                try:
-                    await page.goto(url, wait_until="networkidle", timeout=60000)
-                    await page.wait_for_timeout(10000)  # Espera activa de 10s como en Colab
-                    
-                    if raw_text[0]:
+                await page.goto(url, wait_until="networkidle")
+                await page.wait_for_timeout(10000)  # La espera mágica de 10s que funciona en Colab
+                
+                if raw_text[0]:
+                    try:
                         serie = _parsear_respuesta(raw_text[0])
                         if serie is not None and not serie.empty:
                             resultados[simbolo] = serie
-                            print(f"✓ Datos obtenidos para {simbolo}")
+                            print(f"  ✓ {simbolo} descargado correctamente")
                         else:
-                            print(f"⚠️ Respuesta vacía o inválida para {simbolo}")
-                    else:
-                        print(f"⚠️ No se interceptó 'queryeod' para {simbolo}")
-                        
-                except Exception as exc:
-                    print(f"⚠️ Error de navegación en {simbolo}: {exc}")
-                finally:
-                    await context.close()
+                            print(f"  ✗ {simbolo} — sin datos válidos")
+                    except Exception as e:
+                        print(f"  ✗ {simbolo} — error parseando: {e}")
+                else:
+                    print(f"  ✗ {simbolo} — no se interceptó 'queryeod'")
+                
+                await context.close()
         finally:
             await browser.close()
             
@@ -143,7 +125,7 @@ async def capturar_csv_barchart(simbolos):
 
 
 def run_async_in_thread(coro, timeout=120):
-    """Ejecuta la corrutina en un hilo independiente para no bloquear Streamlit."""
+    """Ejecuta la corrutina en un hilo independiente con su propio event loop."""
     result = {}
     def _runner():
         try:
@@ -156,7 +138,7 @@ def run_async_in_thread(coro, timeout=120):
     thread.join(timeout=timeout)
     
     if thread.is_alive():
-        raise TimeoutError(f"La descarga superó los {timeout} segundos (límite de Streamlit Cloud).")
+        raise TimeoutError(f"La descarga superó los {timeout} segundos.")
     if "error" in result:
         raise result["error"]
     return result.get("value")
@@ -180,7 +162,7 @@ def get_barchart_data(ticker_selected):
     return None
 
 # ==========================================
-# PASO 4: CÁLCULO DE INDICADORES
+# PASO 3: CÁLCULO DE INDICADORES
 # ==========================================
 @st.cache_data(show_spinner="🧮 Calculando indicadores de amplitud...")
 def calculate_indicators(df_barchart, ticker_selected):
@@ -228,6 +210,12 @@ def calculate_indicators(df_barchart, ticker_selected):
 # ==========================================
 # EJECUCIÓN DE CARGA DE DATOS
 # ==========================================
+with st.sidebar:
+    st.title("⚙️ Configuración")
+    ticker = st.selectbox("Mercado a analizar:", ["SPY", "QQQ"], index=0)
+    st.markdown("---")
+    st.info("💡 *La primera vez tardará ~1-2 min en instalar Chromium. Si falla, usa el menú (⋮) -> 'Clear cache' y recarga.*")
+
 # 1. Precio del ETF (yfinance)
 try:
     stock = yf.download(ticker, start='2020-01-01', interval='1d', progress=False, auto_adjust=True)
@@ -256,7 +244,7 @@ if faltan:
 SPADVDEC = calculate_indicators(df_barchart, ticker)
 
 # ==========================================
-# PASO 5: INTERFAZ Y GRÁFICO DINÁMICO
+# PASO 4: INTERFAZ Y GRÁFICO DINÁMICO
 # ==========================================
 INDICATOR_GROUPS = {
     'MIMACD + Señal': ['MIMACD', 'EMAMIMACD'],
